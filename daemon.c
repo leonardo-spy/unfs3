@@ -56,6 +56,7 @@
 #include "daemon.h"
 #include "backend.h"
 #include "Config/exports.h"
+#include "notify.h"
 
 #ifndef SIG_PF
 #define SIG_PF void(*)(int)
@@ -238,7 +239,7 @@ static void remove_pid_file(void)
 static void parse_options(int argc, char **argv)
 {
     int opt = 0;
-    char *optstring = "3bcC:de:hl:m:n:prstTuwi:";
+    char *optstring = "3bcC:de:hl:m:n:NprstTuwi:";
 
 #if defined(WIN32) || defined(AFS_SUPPORT)
     /* Allways truncate to 32 bits in these cases */
@@ -302,6 +303,7 @@ static void parse_options(int argc, char **argv)
                 ("\t-r          report unreadable executables as readable\n");
                 printf
                 ("\t-3          truncate fileid and cookie to 32 bits\n");
+                printf("\t-N          tell clients that ask what others change\n");
                 printf("\t-T          test exports file and exit\n");
                 exit(0);
                 break;
@@ -333,6 +335,9 @@ static void parse_options(int argc, char **argv)
                     fprintf(stderr, "Invalid port\n");
                     exit(1);
                 }
+                break;
+            case 'N':
+                opt_notify = TRUE;
                 break;
             case 'p':
                 opt_portmapper = FALSE;
@@ -613,7 +618,7 @@ static void nfs3_program_3(struct svc_req *rqstp, register SVCXPRT * transp)
         svcerr_decode(transp);
         return;
     }
-    result = (*local) ((char *) &argument, rqstp);
+    result = notify_call(local, (char *) &argument, rqstp);
     if (result != NULL &&
         !svc_sendreply(transp, (xdrproc_t) _xdr_result, result)) {
         svcerr_systemerr(transp);
@@ -1048,7 +1053,7 @@ static void unfs3_svc_run(void)
 
 #if defined(HAVE_SVC_GETREQ_POLL) && HAVE_DECL_SVC_POLLFD
         if (pollfds_len != svc_max_pollfd) {
-            pollfds = realloc(pollfds, sizeof(struct pollfd) * svc_max_pollfd);
+            pollfds = realloc(pollfds, sizeof(struct pollfd) * (svc_max_pollfd + 1));
             if (pollfds == NULL) {
                 perror("unfs3_svc_run: realloc failed");
                 return;
@@ -1062,7 +1067,11 @@ static void unfs3_svc_run(void)
             pollfds[i].revents = 0;
         }
 
-        r = poll(pollfds, svc_max_pollfd, 2*1000);
+        pollfds[pollfds_len].fd = notify_fd();
+        pollfds[pollfds_len].events = POLLIN;
+        pollfds[pollfds_len].revents = 0;
+
+        r = poll(pollfds, pollfds_len + 1, notify_timeout(2*1000));
         if (r < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1070,7 +1079,8 @@ static void unfs3_svc_run(void)
             perror("unfs3_svc_run: poll failed");
             return;
         } else if (r)
-            svc_getreq_poll(pollfds, r);
+            svc_getreq_poll(pollfds, r - (pollfds[pollfds_len].revents != 0));
+        notify_run();
 
 #else
         readfds = svc_fdset;
@@ -1277,6 +1287,8 @@ int main(int argc, char **argv)
         fd_cache_init();
         get_squash_ids();
         exports_parse();
+        if (opt_notify)
+            notify_init(tcptransp);
 
         if (opt_detach) {
             close(pipefd[0]);
